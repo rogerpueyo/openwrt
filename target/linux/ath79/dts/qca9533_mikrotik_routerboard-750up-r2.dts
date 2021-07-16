@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "qca9533_mikrotik_routerboard-16m.dtsi"
+
+/ {
+	compatible = "mikrotik,routerboard-750up-r2", "qca,qca9533";
+	model = "MikroTik RouterBOARD 750UP r2 (hEX PoE lite)";
+
+	aliases {
+		led-boot = &led_usr;
+		led-failsafe = &led_usr;
+		led-upgrade = &led_usr;
+		led-running = &led_usr;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_usr: usr {
+			label = "green:usr";
+			gpios = <&gpio 4 GPIO_ACTIVE_LOW>;
+		};
+
+		port1 {
+			label = "green:port1";
+			gpios = <&ssr 0 GPIO_ACTIVE_LOW>;
+		};
+
+		port2 {
+			label = "green:port2";
+			gpios = <&ssr 1 GPIO_ACTIVE_LOW>;
+		};
+
+		port3 {
+			label = "green:port3";
+			gpios = <&ssr 2 GPIO_ACTIVE_LOW>;
+		};
+
+		port4 {
+			label = "green:port4";
+			gpios = <&ssr 3 GPIO_ACTIVE_LOW>;
+		};
+
+		port5 {
+			label = "green:port5";
+			gpios = <&ssr 4 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	gpio-export {
+		compatible = "gpio-export";
+
+		usb_power {
+			gpio-export,name = "power-usb";
+			gpio-export,output = <1>;
+			gpios = <&ssr 5 GPIO_ACTIVE_HIGH>;
+		};
+	};
+};
+
+&pinmux {
+	pmx_spi_cs1: pinmux_spi_cs1 {
+		pinctrl-single,bits = <0x8 0x0a000000 0xff000000>;
+	};
+
+	pmx_spi_cs2: pinmux_spi_cs2 {
+		pinctrl-single,bits = <0xc 0x00000000 0x000000ff>;
+	};
+};
+
+&spi {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pmx_spi_cs1>, <&pmx_spi_cs2>;
+	cs-gpios = <0>, <0>, <&gpio 12 GPIO_ACTIVE_LOW>;
+
+	ssr: ssr@1 {
+		compatible = "fairchild,74hc595";
+		gpio-controller;
+		#gpio-cells = <2>;
+		registers-number = <1>;
+		reg = <1>;
+		spi-max-frequency = <2200000>;
+	};
+
+	poe@2 {
+		compatible = "mikrotik,mtpoe";
+		reg = <2>;
+		spi-max-frequency = <2200000>;
+		spi-cs-setup-delay-ns = <100000>;
+	};
+};
+
+&usb_phy {
+	status = "okay";
+};
+
+&usb0 {
+	status = "okay";
+};
+
+&eth0 {
+	status = "okay";
+
+	phy-handle = <&swphy4>;
+};
+
+&builtin_switch {
+	compatible = "qca,qca9533-switch";
+	/delete-property/ qca,mib-poll-interval;
+	/delete-node/ mdio-bus;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			ethernet = <&eth1>;
+			phy-mode = "gmii";
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "lan5";
+			phy-mode = "internal";
+			phy-handle = <&swphy0>;
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan4";
+			phy-mode = "internal";
+			phy-handle = <&swphy1>;
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "lan3";
+			phy-mode = "internal";
+			phy-handle = <&swphy2>;
+		};
+
+		port@4 {
+			reg = <4>;
+			label = "lan2";
+			phy-mode = "internal";
+			phy-handle = <&swphy3>;
+		};
+	};
+
+	mdio {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		swphy0: ethernet-phy@0 {
+			reg = <0>;
+		};
+
+		swphy1: ethernet-phy@1 {
+			reg = <1>;
+		};
+
+		swphy2: ethernet-phy@2 {
+			reg = <2>;
+		};
+
+		swphy3: ethernet-phy@3 {
+			reg = <3>;
+		};
+
+		swphy4: ethernet-phy@4 {
+			reg = <4>;
+		};
+	};
+};

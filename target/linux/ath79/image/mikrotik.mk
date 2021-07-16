@@ -30,6 +30,19 @@ define Device/mikrotik_routerboard-750-r2
 endef
 TARGET_DEVICES += mikrotik_routerboard-750-r2
 
+define Device/mikrotik_routerboard-750up-r2
+  $(Device/mikrotik_nor)
+  SOC := qca9533
+  DEVICE_MODEL := RouterBOARD 750UP r2 (hEX PoE lite)
+  DEVICE_PACKAGES += -kmod-ath9k -wpad-basic-mbedtls kmod-usb2 mtpoe_ctrl
+  IMAGE_SIZE := 16256k
+  DEVICE_PACKAGES += kmod-dsa-ar9331 -swconfig -kmod-switch-ar8xxx
+  DEVICE_COMPAT_VERSION := 2.0
+  DEVICE_COMPAT_MESSAGE := Switched to DSA. Cannot preserve the network config.
+  SUPPORTED_DEVICES += rb-750up-r2
+endef
+TARGET_DEVICES += mikrotik_routerboard-750up-r2
+
 define Device/mikrotik_routerboard-911-lite
   $(Device/mikrotik_nor)
   SOC := ar9344

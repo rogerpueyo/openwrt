@@ -1,0 +1,72 @@
+spi: ar934x: drive GPIO chip select before starting a transfer
+
+The AR934x shifter asserts native chip select when it starts clocking data.
+Use an optional GPIO chip select to apply the SPI peripheral setup delay
+before starting the shifter. Keep GPIO CS asserted through the final
+transfer delays and release it on error. Enable GPIO descriptors only on
+the RB750UPr2.
+
+--- a/drivers/spi/spi-ar934x.c
++++ b/drivers/spi/spi-ar934x.c
+@@ -10,6 +10,7 @@
+ // Copyright (C) 2014-2015 Felix Fietkau <nbd@nbd.name>
+ 
+ #include <linux/clk.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+@@ -81,6 +82,8 @@
+ 	struct ar934x_spi *sp = spi_controller_get_devdata(ctlr);
+ 	struct spi_transfer *t = NULL;
+ 	struct spi_device *spi = m->spi;
++	struct gpio_desc *cs_gpio = spi_get_csgpiod(spi, 0);
++	bool cs_needs_release = false;
+ 	unsigned long trx_done, trx_cur;
+ 	int stat = 0;
+ 	u8 bpw, term = 0;
+@@ -124,6 +127,17 @@
+ 				for (i = 1; i < trx_cur; i++)
+ 					reg = reg << 8 | tx_buf[i];
+ 				iowrite32(reg, sp->base + AR934X_SPI_DATAOUT);
++			}
++
++			if (cs_gpio && !cs_needs_release) {
++				cs_needs_release = true;
++				stat = gpiod_set_value_cansleep(cs_gpio, 1);
++				if (stat < 0)
++					goto msg_done;
++
++				stat = spi_delay_exec(&spi->cs_setup, NULL);
++				if (stat < 0)
++					goto msg_done;
+ 			}
+ 
+ 			reg = AR934X_SPI_SHIFT_VAL(spi_get_chipselect(spi, 0), term,
+@@ -150,6 +164,16 @@
+ 	}
+ 
+ msg_done:
++	if (cs_needs_release) {
++		int ret = gpiod_set_value_cansleep(cs_gpio, 0);
++
++		if (ret < 0) {
++			dev_err(&spi->dev, "failed to release GPIO chip select: %d\n",
++				ret);
++			if (!stat)
++				stat = ret;
++		}
++	}
+ 	m->status = stat;
+ 	spi_finalize_current_message(ctlr);
+ 
+@@ -197,6 +221,9 @@
+ 				   SPI_BPW_MASK(16) | SPI_BPW_MASK(8);
+ 	ctlr->dev.of_node = pdev->dev.of_node;
+ 	ctlr->num_chipselect = 3;
++	/* Limit the GPIO chip-select experiment to the RB750UPr2. */
++	ctlr->use_gpio_descriptors =
++		of_machine_is_compatible("mikrotik,routerboard-750up-r2");
+ 
+ 	dev_set_drvdata(&pdev->dev, ctlr);
+ 

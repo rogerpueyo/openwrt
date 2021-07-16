@@ -1,0 +1,240 @@
+Recognize the RB750UPr2 and validate options before opening SPI
+
+Match full board-name tokens and preserve the existing aliases. Reject
+invalid numeric options and board-specific port indices before bus access.
+Give the RB750UPr2 its measured status order for physical ports 2 to 5.
+Append the profile to preserve the existing numeric board selectors.
+
+diff --git a/mk_boards.h b/mk_boards.h
+--- a/mk_boards.h
++++ b/mk_boards.h
+@@ -36,7 +36,14 @@ const struct poe_board poe_boards[ ] = {
+ 		.spidev = "/dev/spidev2.0",
+ 		.ports_num = 8,
+ 		.port_state_map = {0x8, 0x7, 0x6, 0x5, 0x4, 0x3, 0x2, 0x1}
++	}, { /* RouterBOARD 750UP r2 (hEX PoE lite) */
++		.name = "mikrotik,routerboard-750up-r2",
++		.proto_ver = 2,
++		.spidev = "/dev/spidev0.2",
++		.ports_num = 4,
++		/* Status offsets for physical ports 2 through 5. */
++		.port_state_map = {0xc, 0xb, 0xa, 0xd}
+ 	}
+ };//----------------------------------------------------------------------------------
+ 
+ #endif
+diff --git a/mtpoe_ctrl.c b/mtpoe_ctrl.c
+index 793e025..e0c9152 100644
+--- a/mtpoe_ctrl.c
++++ b/mtpoe_ctrl.c
+@@ -18,7 +18,7 @@ char err_mess[255];
+ 	закрывает ioctl файл и умирает напечатав ошибку
+ */
+ void die(int code){
+-	if(spidev_fd > 0){
++	if(spidev_fd >= 0){
+ 		close(spidev_fd);
+ 		spidev_fd = -1;
+ 	}
+@@ -288,10 +288,6 @@ static void __set_poe(int port, int val){
+ 	action для устанавки состояние определенного PoE порта
+ */
+ static void do_action_set_poe(void){
+-	if(port < 0 || port >= POE_PORTS_N)
+-		die_and_mess(-20, "port value must be 0..%d", POE_PORTS_N);
+-	if(val < 0 || val > 2)
+-		die_and_mess(-20, "PoE value must be 0..2");
+ 	__set_poe(port, val);
+ 	scobs({
+ 		printf("  status: \"ok\"\n");
+@@ -416,87 +412,71 @@ static const struct my_action_opt my_actions[] = {
+ 	{ NULL, NULL }
+ };
+ 
+-/*************************************************************************************
+-	ищет значение переменной action среди известных my_actions и выполняет
+-	react в случае если поиск был успешным */
+-#define my_action_react(react){                           \
+-	const struct my_action_opt *my_action = &my_actions[0]; \
+-	while(my_action->name){                                 \
+-		if(!strcmp(action, my_action->name)){                 \
+-			react;                                              \
+-			break;                                              \
+-		}                                                     \
+-		my_action++;                                          \
+-	}                                                       \
+-	if(!my_action->name)                                    \
+-		fprintf(stderr, "Unknown action := '%s'\n", action);  \
+-}//-----------------------------------------------------------------------------------
++static my_action_cb find_action(void)
++{
++	const struct my_action_opt *entry;
+ 
+-/*************************************************************************************
+-	выполняет указанное в значении параметра action действие */
+-static void do_action(){
+-	my_action_react(my_action->cb());
+-}//-----------------------------------------------------------------------------------
++	for (entry = my_actions; entry->name; entry++) {
++		if (!strcmp(action, entry->name))
++			return entry->cb;
++	}
+ 
+-/*************************************************************************************
+-	пытается по модели устройства определить версию poe протокола. */
+-char *try_to_detect_poe_board(int fallback_val){
+-	static char res[8];
++	return NULL;
++}
++
++static int try_to_detect_poe_board(void)
++{
+ 	char buf[POE_BOARD_NAME_LEN];
+-	int board_index = fallback_val;
+-	int fd = -1;
+-	size_t len;
++	ssize_t len;
++	int fd;
++
+ 	fd = open(BOARD_NAME_FILE, O_RDONLY);
+-	if(fd > 0){
+-		len = read(fd, buf, sizeof(buf) - 1);
+-		if(len > 0){
+-			int a;
+-			buf[len] = '\0';
+-			if(len > 0 && buf[len - 1] == '\n')
+-				buf[--len] = '\0';
+-			for(a = 0; a < BOARDS_NUM; a++){
+-				const char *n = poe_boards[a].name;
+-				const char *c;
+-				do{
+-					c = strchr(n, ' ');
+-					int n_len = (c == NULL) ? strlen(n) : (int)(c - n);
+-					if((n_len = len) && !strncmp(buf, n, len)){
+-						board_index = a;
+-						a = BOARDS_NUM;
+-						break;
+-					}
+-					n = c + 1;
+-				} while(c != NULL);
+-			}
++	if (fd < 0)
++		return -1;
++
++	len = read(fd, buf, sizeof(buf));
++	close(fd);
++	if (len <= 0 || len == (ssize_t)sizeof(buf))
++		return -1;
++	if (buf[len - 1] == '\n')
++		len--;
++
++	for (size_t i = 0; i < BOARDS_NUM; i++) {
++		const char *alias = poe_boards[i].name;
++
++		while (alias) {
++			const char *end = strchr(alias, ' ');
++			size_t alias_len = end ? (size_t)(end - alias) : strlen(alias);
++
++			if (alias_len == (size_t)len && !memcmp(buf, alias, alias_len))
++				return i;
++			alias = end ? end + 1 : NULL;
+ 		}
+-		close(fd);
+ 	}
+-	snprintf(res, sizeof(res), "%d", board_index);
+-	return res;
+-}//-----------------------------------------------------------------------------------
+ 
++	return -1;
++}
+ 
+ /*************************************************************************************
+ 	main
+ */
+ int main(int argc, char *argv[]){
++	my_action_cb callback;
+ 	int count = 0;
+ 	setup_sig_kill_handler(); //устанавливаем обработчики сигналов
+ 	//проинитим массив переданных опций
+ 	memset(passed_options, 0x0, sizeof(passed_options));
+ 	//парсим переданные нам опции
+ 	parse_options(argc, argv);
+-	if(board == 0)
+-	{
+-		add_default_if_not_set(board, try_to_detect_poe_board(BOARDS_NUM));
+-		if(board == BOARDS_NUM)
+-			die_and_mess(100, "Unsupported PoE device !");
+-	}else
+-	{
++	if (board == 0) {
++		board = try_to_detect_poe_board();
++		if (board < 0)
++			die_and_mess(100, "Unsupported PoE device");
++	} else {
+ 		board--;
+ 	}
+-	if(!poe_proto) //если протокол poe не был задан
+-		add_default_if_not_set(poe_proto, sprf("%d", poe_boards[board].proto_ver));
++	if (!poe_proto)
++		poe_proto = poe_boards[board].proto_ver;
+ 	add_default_if_not_set(dev_file, poe_boards[board].spidev);
+ 	if(version) //это тоже самое что и --action="get_version"
+ 		add_default_if_not_set(action, "get_version");
+@@ -506,13 +486,23 @@ int main(int argc, char *argv[]){
+ 		print_opts_vars_info(my_options); //напечатает отладочную информацию
+ 		die(0); //и выходим
+ 	}
+-	//открываем файл на чтение(этого вполне достаточно для ioctl-я)
+-	if((spidev_fd = open(dev_file, O_RDONLY)) < 0){
+-		die_and_mess(-1, "Can't open device %s", dev_file);
++	callback = find_action();
++	if (!callback)
++		die_and_mess(-2, "Unknown action: %.200s", action);
++	if (port >= POE_PORTS_N || (callback == do_action_set_poe && port < 0))
++		die_and_mess(-20, "port value must be 0..%d", POE_PORTS_N - 1);
++	if (callback == do_action_set_poe && (val < 0 || val > 2))
++		die_and_mess(-20, "PoE value must be 0..2");
++	if (callback == do_action_get_version) {
++		callback();
++		die(0);
+ 	}
++
++	if ((spidev_fd = open(dev_file, O_RDONLY)) < 0)
++		die_and_mess(-1, "Can't open device %s: %s", dev_file, strerror(errno));
+ 	while(!need_exit){
+ 		//если мы здесь то по крайней мере action параметр передан. выполняем указанное в action действие.
+-		do_action();
++		callback();
+ 		if(period == 0)
+ 	 	break;
+ 		count++;
+diff --git a/params.h b/params.h
+index 9b2decd..87b1fe9 100644
+--- a/params.h
++++ b/params.h
+@@ -173,14 +173,17 @@ unsigned char passed_options[opt_MAX];
+       break;                                                                         \
+     case('i'):                                                                       \
+       {                                                                              \
+-        int ival = atoi(val);                                                        \
+-        /* разрешаем от limL .. limH */                                              \
+-        if(ival < my_opt->l_min || ival > my_opt->l_max){                            \
+-          fprintf(stderr, "option '%s' is out of range!"                             \
+-                  " must be [ %d .. %d ] but you set %d\n",                          \
+-                  my_opt->name, my_opt->l_min, my_opt->l_max, ival);                 \
+-          die(-2);                                                                   \
+-        }                                                                            \
++        const char *input = (val); \
++        char *end; \
++        long ival; \
++        errno = 0; \
++        ival = strtol(input, &end, 10); \
++        if (input == end || *end || errno == ERANGE || \
++            ival < my_opt->l_min || ival > my_opt->l_max) { \
++          fprintf(stderr, "option '%s' must be an integer from %d to %d\n", \
++                  my_opt->name, my_opt->l_min, my_opt->l_max); \
++          die(-2); \
++        } \
+         *(int *)my_opt->ptr = ival;                                                  \
+       }                                                                              \
+       break;                                                                         \

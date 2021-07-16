@@ -1,0 +1,161 @@
+Subject: [PATCH] net: dsa: ar9331: support the QCA9533 integrated switch
+
+Use the AR8229 membership and flood registers and split PHY4 off
+for the dedicated WAN MAC. Use PHY polling on this platform.
+
+--- a/drivers/net/dsa/qca/ar9331.c
++++ b/drivers/net/dsa/qca/ar9331.c
+@@ -52,6 +52,19 @@
+ 
+ /* dummy reg to change page */
+ #define AR9331_SW_REG_PAGE			0x40000
++
++/* QCA9533 integrated AR8229 */
++#define AR8229_REG_OPER_MODE0			0x04
++#define AR8229_MAC_GMII_EN			BIT(6)
++#define AR8229_REG_OPER_MODE1			0x08
++#define AR8229_PHY4_MII_EN			BIT(28)
++#define AR8229_REG_CPU_PORT			0x78
++#define AR8229_CPU_PORT_EN			BIT(8)
++#define AR8229_MIRROR_DISABLED			GENMASK(7, 4)
++#define AR8229_REG_MIB_FUNC			0x80
++#define AR8229_MIB_EN				BIT(30)
++#define AR8229_REG_PORT_VLAN2(p)		(0x10c + (p) * 0x100)
++#define AR8229_FLOOD_TO_CPU			(BIT(25) | BIT(16) | BIT(0))
+ 
+ /* Global Interrupt */
+ #define AR9331_SW_REG_GINT			0x10
+@@ -239,6 +252,7 @@
+ 	struct device *dev;
+ 	struct dsa_switch ds;
+ 	struct dsa_switch_ops ops;
++	bool qca9533;
+ 	struct irq_domain *irqdomain;
+ 	u32 irq_mask;
+ 	struct mutex lock_irq;
+@@ -422,7 +436,9 @@
+ 			 AR9331_SW_8021Q_MODE_NONE) |
+ 		FIELD_PREP(AR9331_SW_PORT_VLAN_PORT_VID_MEMBER, port_mask);
+ 
+-	ret = regmap_write(regmap, AR9331_SW_REG_PORT_VLAN(port), val);
++	/* AR8229 keeps the PVID in VLAN1 and membership in VLAN2. */
++	ret = regmap_write(regmap, priv->qca9533 ? AR8229_REG_PORT_VLAN2(port) :
++			   AR9331_SW_REG_PORT_VLAN(port), val);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -437,15 +453,49 @@
+ 	return ret;
+ }
+ 
++static int qca9533_sw_setup(struct ar9331_sw_priv *priv)
++{
++	struct regmap *map = priv->regmap;
++	int ret;
++
++	/* GMAC1 is the CPU port. Route PHY4 directly to GMAC0 for WAN. */
++	ret = regmap_write(map, AR8229_REG_OPER_MODE0, AR8229_MAC_GMII_EN);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(map, AR9331_SW_REG_PORT_STATUS(5), 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(map, AR8229_REG_OPER_MODE1, AR8229_PHY4_MII_EN);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(map, AR8229_REG_CPU_PORT,
++			   AR8229_CPU_PORT_EN | AR8229_MIRROR_DISABLED);
++	if (ret)
++		return ret;
++
++	return regmap_set_bits(map, AR8229_REG_MIB_FUNC, AR8229_MIB_EN);
++}
++
+ static int ar9331_sw_setup(struct dsa_switch *ds)
+ {
+ 	struct ar9331_sw_priv *priv = ds->priv;
+ 	struct regmap *regmap = priv->regmap;
++	u32 flood_mask = AR9331_SW_FLOOD_MASK_BROAD_TO_CPU;
+ 	int ret, i;
+ 
+ 	ret = ar9331_sw_reset(priv);
+ 	if (ret)
+ 		return ret;
++
++	if (priv->qca9533) {
++		ret = qca9533_sw_setup(priv);
++		if (ret)
++			return ret;
++		flood_mask = AR8229_FLOOD_TO_CPU;
++	}
+ 
+ 	/* Reset will set proper defaults. CPU - Port0 will be enabled and
+ 	 * configured. All other ports (ports 1 - 5) are disabled
+@@ -456,8 +506,7 @@
+ 
+ 	/* Do not drop broadcast frames */
+ 	ret = regmap_write_bits(regmap, AR9331_SW_REG_FLOOD_MASK,
+-				AR9331_SW_FLOOD_MASK_BROAD_TO_CPU,
+-				AR9331_SW_FLOOD_MASK_BROAD_TO_CPU);
++				flood_mask, flood_mask);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -949,7 +998,7 @@
+ }
+ 
+ static const struct regmap_range ar9331_valid_regs[] = {
+-	regmap_reg_range(0x0, 0x0),
++	regmap_reg_range(0x0, 0x8),
+ 	regmap_reg_range(0x10, 0x14),
+ 	regmap_reg_range(0x20, 0x24),
+ 	regmap_reg_range(0x2c, 0x30),
+@@ -1055,9 +1104,14 @@
+ 	priv->sbus = mdiodev->bus;
+ 	priv->dev = &mdiodev->dev;
+ 
+-	ret = ar9331_sw_irq_init(priv);
+-	if (ret)
+-		return ret;
++	priv->qca9533 = of_device_is_compatible(priv->dev->of_node,
++					       "qca,qca9533-switch");
++	/* The QCA9533 PHYs use polling. */
++	if (!priv->qca9533) {
++		ret = ar9331_sw_irq_init(priv);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ds = &priv->ds;
+ 	ds->dev = &mdiodev->dev;
+@@ -1083,7 +1137,8 @@
+ 	return 0;
+ 
+ err_remove_irq:
+-	irq_domain_remove(priv->irqdomain);
++	if (priv->irqdomain)
++		irq_domain_remove(priv->irqdomain);
+ 
+ 	return ret;
+ }
+@@ -1102,7 +1157,8 @@
+ 		cancel_delayed_work_sync(&port->mib_read);
+ 	}
+ 
+-	irq_domain_remove(priv->irqdomain);
++	if (priv->irqdomain)
++		irq_domain_remove(priv->irqdomain);
+ 	dsa_unregister_switch(&priv->ds);
+ 
+ 	reset_control_assert(priv->sw_reset);
+@@ -1122,6 +1178,7 @@
+ 
+ static const struct of_device_id ar9331_sw_of_match[] = {
+ 	{ .compatible = "qca,ar9331-switch" },
++	{ .compatible = "qca,qca9533-switch" },
+ 	{ },
+ };
+ 

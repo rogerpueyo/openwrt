@@ -42,6 +42,13 @@ mikrotik,routerboard-952ui-5ac2nd)
 	ucidef_set_led_switch "port4" "port4" "green:port4" "switch0" "0x04"
 	ucidef_set_led_switch "port5" "port5" "green:port5" "switch0" "0x02"
 	;;
+mikrotik,routerboard-750up-r2)
+	ucidef_set_led_netdev "port1" "port1" "green:port1" "eth1"
+	ucidef_set_led_netdev "port2" "port2" "green:port2" "lan2"
+	ucidef_set_led_netdev "port3" "port3" "green:port3" "lan3"
+	ucidef_set_led_netdev "port4" "port4" "green:port4" "lan4"
+	ucidef_set_led_netdev "port5" "port5" "green:port5" "lan5"
+	;;
 mikrotik,routerboard-lhg-2nd|\
 mikrotik,routerboard-mapl-2nd|\
 mikrotik,routerboard-wap-2nd)

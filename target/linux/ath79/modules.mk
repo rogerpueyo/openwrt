@@ -14,3 +14,15 @@ define KernelPackage/leds-reset/description
 endef
 
 $(eval $(call KernelPackage,leds-reset))
+
+define KernelPackage/dsa-ar9331
+  SUBMENU:=Network Devices
+  TITLE:=Atheros AR9331 and QCA9533 integrated switch DSA support
+  DEPENDS:=@TARGET_ath79 +kmod-dsa +kmod-regmap-core
+  KCONFIG:=CONFIG_NET_DSA_AR9331 CONFIG_NET_DSA_TAG_AR9331
+  FILES:=$(LINUX_DIR)/drivers/net/dsa/qca/ar9331.ko \
+	$(LINUX_DIR)/net/dsa/tag_ar9331.ko
+  AUTOLOAD:=$(call AutoLoad,42,tag_ar9331 ar9331,1)
+endef
+
+$(eval $(call KernelPackage,dsa-ar9331))

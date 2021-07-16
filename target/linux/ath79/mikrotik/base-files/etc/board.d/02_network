@@ -25,6 +25,9 @@ ath79_setup_interfaces()
 		ucidef_add_switch "switch0" \
 			"0@eth0" "1:lan:4" "2:lan:1" "3:lan:3" "4:lan:2"
 		;;
+	mikrotik,routerboard-750up-r2)
+		ucidef_set_interfaces_lan_wan "lan2 lan3 lan4 lan5" "eth1"
+		;;
 	mikrotik,routerboard-911-lite|\
 	mikrotik,routerboard-911g-xhpnd|\
 	mikrotik,routerboard-912uag-2hpnd|\

@@ -1,0 +1,154 @@
+Report invalid SPI responses and retries
+
+Show the attempt, failure reason and available reply bytes. Preserve the
+read retry limit and issue each power-setting command only once.
+Read replies repeat the reply CRC twice, but a POE_CMD_ON_OFF reply ends
+with the bitwise complement of the request CRC echo instead of a second
+reply CRC (verified on four hardware exchanges, POE-write-test-pre-
+handoff.log). Require the first reply CRC byte for the power-setting
+command and the inverted request CRC as its trailing byte; reads keep
+the doubled-CRC rule. The port and value echo checked by __set_poe()
+still guards every write.
+
+diff --git a/mk_com.c b/mk_com.c
+index c63c463..7d67b6d 100644
+--- a/mk_com.c
++++ b/mk_com.c
+@@ -9,6 +9,7 @@
+ #include <linux/types.h>
+ #include <linux/spi/spidev.h>
+ #include <errno.h>
++#include "mk_com.h"
+ 
+ /* экспорт ф-й и переменных из mtpoe_ctrl.c */
+ void die(int code);
+@@ -115,76 +116,71 @@ static void spidev_init(int fd){
+ /*************************************************************************************
+   выполняет ioctl запрос к spidev драйверу и проверяет полученный ответ(crc, cmd num, etc...)
+ */
+-uint8_t *spidev_query(int fd, uint8_t cmd, uint8_t arg1, uint8_t arg2){
+-	int ret;
+-	const int max_retry_count = 10; //сколько retry пытаться делать
+-	uint8_t tx_crc;
+-	uint8_t rx_crc;
+-	uint8_t *p;
+-	int a;
++uint8_t *spidev_query(int fd, uint8_t cmd, uint8_t arg1, uint8_t arg2)
++{
++	/* A failed reply to a power write does not prove the write failed. */
++	const int max_attempts = cmd == POE_CMD_ON_OFF ? 1 : 11;
++	uint8_t echo_crc;
++	char failure[128];
+ 	struct spi_ioc_transfer tr = {
+ 		.tx_buf = (unsigned long)tx,
+ 		.rx_buf = (unsigned long)rx,
+ 		.len = iobuf_len,
+-		.delay_usecs = INTERBYTE_DELAY_USEC, //задержка с переключением CS после окончания запроса
+-		.word_delay_usecs = INTERBYTE_DELAY_USEC, //задержка между передачей слов(8 бит за раз, потом ждем, чтобы микроконтроллер успел это принять)
+-		.speed_hz = speed,
+-		.bits_per_word = bits,
++		.delay_usecs = INTERBYTE_DELAY_USEC,
++		.word_delay_usecs = INTERBYTE_DELAY_USEC,
+ 	};
+-	//выполним инит spidev fd
++
+ 	spidev_init(fd);
+-	//пытамся делать Retry в случае ошибки
+-	for(a = 0; ; a++){
+-		if(a > 0) //если это не первая попытка
+-			usleep(INTERBYTE_DELAY_USEC * a);
+-		//подготовим буферы
+-		memset(tx, 0x0, sizeof(tx));
+-		memset(rx, 0x0, sizeof(rx));
+-		p = tx;
+-		*(p++) = cmd; //номер команды
+-		*(p++) = arg1; //arg1
+-		*(p++) = arg2; //arg2
+-		tx_crc = dallas_crc8((void*)tx, 3); //crc-8
+-		*(p++) = tx_crc;
++	tr.speed_hz = speed;
++	tr.bits_per_word = bits;
++
++	memset(tx, 0, sizeof(tx));
++	tx[0] = cmd;
++	tx[1] = arg1;
++	tx[2] = arg2;
++	tx[3] = dallas_crc8(tx, 3);
++	echo_crc = (poe_proto == 3 || poe_proto == 4) ? 0xff : tx[3];
++
++	for (int attempt = 1; attempt <= max_attempts; attempt++) {
++		uint8_t reply_crc;
++		int ret, io_error;
++
++		if (attempt > 1)
++			usleep(INTERBYTE_DELAY_USEC * (attempt - 1));
++		memset(rx, 0, sizeof(rx));
++
+ 		dump_buf_if_verb(tx, iobuf_len);
+-		//выполняем ioctl запрос
+ 		ret = ioctl(fd, SPI_IOC_MESSAGE(1), &tr);
++		io_error = errno;
+ 		dump_buf_if_verb(rx, iobuf_len);
+-		if(ret < 1){
+-			if(a < max_retry_count) continue; //try to retry
+-			pabort("can't send spi message");
+-		}
+-		if(ret != iobuf_len){
+-			if(a < max_retry_count) continue; //try to retry
+-			die_and_mess(-100, "expected ansver len != ret len: %zu vs %d",
+-				iobuf_len, ret);
+-		}
+-		/* проверим то, что получили от микроконтроллера */
+-		p = rx + 4;	//p указывает на начало ответа(+4 байта)
+-		if((poe_proto == 3) || (poe_proto == 4))
+-			tx_crc = 0xFF;
+-		//проверим что rx[0] == tx_crc
+-		if(*(p++) != tx_crc){
+-			if(a < max_retry_count) continue; //try to retry
+-			die_and_mess(-101, "Tx CRC error: 0x%x vs 0x%x", *(p - 1), tx_crc);
+-		}
+-		//проверим что rx[1] == номер команды
+-		if(*p != cmd){
+-			if(a < max_retry_count) continue; //try to retry
+-			die_and_mess(-102, "Cmd num error!: 0x%x vs 0x%x", *p, cmd);
++
++		reply_crc = dallas_crc8(rx + 5, 3);
++		if (ret < 0) {
++			snprintf(failure, sizeof(failure), "SPI transfer failed: %s", strerror(io_error));
++		} else if (ret != iobuf_len) {
++			snprintf(failure, sizeof(failure), "short reply: %d of %zu bytes", ret, iobuf_len);
++		} else if (rx[4] != echo_crc) {
++			snprintf(failure, sizeof(failure), "request CRC echo 0x%02x, expected 0x%02x", rx[4], echo_crc);
++		} else if (rx[5] != cmd) {
++			snprintf(failure, sizeof(failure), "command echo 0x%02x, expected 0x%02x", rx[5], cmd);
++		} else if (rx[8] != reply_crc || (cmd == POE_CMD_ON_OFF ? rx[9] != (uint8_t)~rx[4] : rx[9] != reply_crc)) {
++			snprintf(failure, sizeof(failure), "reply CRC bytes 0x%02x 0x%02x, expected 0x%02x", rx[8], rx[9], reply_crc);
++		} else {
++			return rx + 6;
+ 		}
+-		//проверим rx_crc(p указывает на байт с номером команды)
+-		rx_crc = dallas_crc8((void*)(p++), 3);
+-		//rx_crc вопторяется два раза!(p указыет на байт полезных данных)
+-		if(rx_crc != p[2] || rx_crc != p[3]){
+-			if(a < max_retry_count) continue; //try to retry
+-			die_and_mess(-101, "Rx CRC error!: 0x%x vs 0x%x, 0x%x", rx_crc, p[2], p[3]);
++
++		fprintf(stderr, "SPI command 0x%02x, attempt %d/%d: %s", cmd, attempt, max_attempts, failure);
++		if (ret > 0) {
++			fprintf(stderr, "; rx:");
++			for (size_t i = 0; i < (size_t)ret && i < iobuf_len; i++)
++				fprintf(stderr, " %02x", rx[i]);
+ 		}
+-		break;
++		fputc('\n', stderr);
+ 	}
+-	//передаем полезные данные(2 байта) ответа от микроконтроллера
+-	return p;
+-}//-----------------------------------------------------------------------------------
++
++	die_and_mess(-100, "SPI command 0x%02x failed after %d attempt(s): %s", cmd, max_attempts, failure);
++	return NULL;
++}
+ 
+ /*************************************************************************************
+   выполняет ioctl запрос к spidev драйверу чтобы отправить $len @tx_raw_data байт.
